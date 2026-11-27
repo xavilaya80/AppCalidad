@@ -12,6 +12,14 @@ let pendientesCache = [];
 let resumenTurnosCache = [];
 let desviacionesCache = [];   // C2: cavidades que fallaron, ronda por ronda
 let configActaCache = { destinatarios: [], jefeTurno: '' };
+
+/*
+ * Rotacion de jefes de turno, tal como la define el backend.
+ *
+ * Los nombres y la fecha de arranque viven en una sola linea del Code.gs: aqui
+ * solo se reciben. Asi, cambiar un jefe no obliga a tocar dos archivos.
+ */
+let rotacionJefes = null;
 let estadoMaquinasCache = {};   // que maquinas estan detenidas AHORA
 let metaHistorial = { dias: 7, desde: '', truncado: 0 };   // ventana que envió el backend
 let filasHistorialVisibles = 0;                            // paginado del render
@@ -1054,6 +1062,71 @@ function resetFormularioCompleto() {
   resetFormularioIdentificacion();
 }
 
+/*
+ * Primer valor REAL de cada medicion entre todas las cavidades.
+ *
+ * "No Aplica" y "N/A" se descartan igual que un campo vacio: son la respuesta a
+ * "no se midio", y si otra cavidad si tiene el dato, ese es el que vale.
+ */
+function esMedicionUtil(valor) {
+  const v = String(valor === null || valor === undefined ? '' : valor).trim();
+  if (!v || v === '-') return false;
+  const bajo = v.toLowerCase();
+  return bajo !== 'n/a' && bajo !== 'no aplica' && bajo !== 'noaplica';
+}
+
+function resumenTerreno(cavidades) {
+  const primera = cavidades[0] || {};
+  const salida = {};
+
+  ['color', 'ciclo', 'peso', 'probador'].forEach(clave => {
+    // Se busca la primera cavidad con dato y se conserva SU estado, para que el
+    // valor y su Cumple / No Cumple sigan correspondiendose.
+    const conDato = cavidades.find(c => c && esMedicionUtil(c[clave + '_med']));
+    const origen = conDato || primera;
+
+    salida[clave + '_med'] = origen[clave + '_med'] !== undefined ? origen[clave + '_med'] : '';
+    salida[clave + '_val'] = origen[clave + '_val'] !== undefined ? origen[clave + '_val'] : '';
+  });
+
+  return salida;
+}
+
+/*
+ * Jefe que corresponde segun la rotacion quincenal.
+ *
+ * Es una PROPUESTA: el campo del acta queda editable. La rotacion real se rompe
+ * con vacaciones, licencias y reemplazos de un dia, y un acta que afirma que
+ * alguien estaba de jefe cuando no estaba es un registro falso.
+ *
+ * Devuelve '' si todavia no llego la configuracion del servidor; en ese caso el
+ * backend igual completa el campo al generar el acta.
+ */
+function jefeDeTurnoPropuesto(fechaOperativa, turno) {
+  if (!rotacionJefes || !rotacionJefes.inicio) return '';
+
+  const iso = String(fechaOperativa || '').substr(0, 10);
+  if (iso.length !== 10) return '';
+
+  // Mediodia y no medianoche: evita que un cambio de horario de verano corra la
+  // fecha un dia y desplace toda la rotacion.
+  const inicio = new Date(rotacionJefes.inicio + 'T12:00:00');
+  const fecha = new Date(iso + 'T12:00:00');
+  if (isNaN(inicio) || isNaN(fecha)) return '';
+
+  const dias = Math.floor((fecha - inicio) / 86400000);
+  const bloque = Math.floor(dias / 14);
+
+  // El % de JavaScript devuelve negativo para fechas anteriores al inicio; esto
+  // lo normaliza para que la rotacion tambien valga hacia atras.
+  const par = ((bloque % 2) + 2) % 2;
+
+  const esManana = String(turno || '').toLowerCase().indexOf('noche') === -1;
+
+  if (par === 0) return esManana ? rotacionJefes.mananaInicial : rotacionJefes.nocheInicial;
+  return esManana ? rotacionJefes.nocheInicial : rotacionJefes.mananaInicial;
+}
+
 // ============ CONFIRMACION DE OPERARIO NUEVO ============
 /*
  * Antes de registrar un operario que no esta en la lista, se pregunta.
@@ -1599,9 +1672,20 @@ function setupEventListeners() {
     btn.disabled = true; btn.innerText = "Enviando a Laboratorio...";
 
     try {
-      // La cavidad 1 viaja tambien en llaves planas: la cabecera la conserva para
-      // el historial y el grafico. El array lleva LAS 24.
-      const primeraCav = dataIdent.cavidadesTerreno[0] || {};
+      /*
+       * Resumen de terreno para la cabecera: el array lleva TODAS las cavidades.
+       *
+       * Antes aqui se tomaba solamente la cavidad 1. El problema aparecia con el
+       * tiempo de ciclo, que es un dato de la MAQUINA y no de la cavidad: el
+       * inspector lo anota una sola vez, en la cavidad que este midiendo, y si no
+       * era la primera la cabecera quedaba vacia. El acta de traspaso mostraba la
+       * columna Ciclo en blanco aunque el dato estuviera cargado.
+       *
+       * Ahora, para cada medicion, se toma la primera cavidad que tenga un valor
+       * real; si ninguna lo tiene, se conserva lo de la cavidad 1 para no perder
+       * su estado (Cumple / No Aplica).
+       */
+      const primeraCav = resumenTerreno(dataIdent.cavidadesTerreno || []);
 
       const resultado = await enviarConCola({
         action: 'crearRonda',
@@ -2886,6 +2970,7 @@ async function procesarCatalogo(res) {
     resumenTurnosCache = data.resumenTurnos || [];
     desviacionesCache = data.desviaciones || [];
     configActaCache = data.configActa || { destinatarios: [], jefeTurno: '' };
+    if (data.rotacionJefes) rotacionJefes = data.rotacionJefes;
     estadoMaquinasCache = data.estadoMaquinas || {};
     metaHistorial = {
       dias: data.historialDias || 7,
@@ -3198,9 +3283,38 @@ function abrirModalActa(turno, fecha) {
   const sub = document.getElementById('acta-subtitulo');
   if (sub) sub.innerText = `${turno} · ${fecha}`;
 
-  // El jefe de turno y los correos se recuerdan: son los mismos casi siempre.
+  /*
+   * El jefe se PROPONE por rotacion; los correos si se recuerdan.
+   *
+   * Antes el jefe tambien se recordaba, y ese era el problema: el campo venia
+   * completo con el ultimo nombre escrito alguna vez, nadie lo cambiaba, y
+   * todas las actas salian con la misma persona aunque en planta los jefes
+   * rotaran cada dos semanas.
+   */
   const jefe = document.getElementById('input-acta-jefe');
-  if (jefe) jefe.value = configActaCache.jefeTurno || '';
+  if (jefe) {
+    jefe.value = jefeDeTurnoPropuesto(fecha, turno);
+    jefe.title = 'Propuesto según la rotación. Cambialo si ese día cubrió otra persona.';
+  }
+
+  const notaJefe = document.getElementById('acta-jefe-nota');
+  if (notaJefe) {
+    notaJefe.textContent = jefe && jefe.value
+      ? 'Propuesto según la rotación de turnos. Corregilo si no corresponde.'
+      : '';
+  }
+
+  // Los dos jefes quedan a un toque, sin impedir escribir otro nombre.
+  const listaJefes = document.getElementById('lista-jefes-turno');
+  if (listaJefes && rotacionJefes) {
+    listaJefes.innerHTML = '';
+    [rotacionJefes.mananaInicial, rotacionJefes.nocheInicial].forEach(nombre => {
+      if (!nombre) return;
+      const op = document.createElement('option');
+      op.value = nombre;
+      listaJefes.appendChild(op);
+    });
+  }
 
   const correos = document.getElementById('input-acta-correos');
   if (correos) correos.value = (configActaCache.destinatarios || []).join(', ');
@@ -3308,8 +3422,9 @@ async function ejecutarActa(enviar) {
 
     // Se recuerdan para el proximo turno, pero solo si el acta salio bien.
     if (correos.length > 0 || jefe) {
-      configActaCache = { destinatarios: correos, jefeTurno: jefe };
-      enviarAlBackend({ action: 'guardarConfigActa', destinatarios: correos, jefeTurno: jefe });
+      // Solo se recuerdan los correos: el jefe lo propone la rotacion en cada acta.
+      configActaCache = { destinatarios: correos, jefeTurno: '' };
+      enviarAlBackend({ action: 'guardarConfigActa', destinatarios: correos });
     }
 
     let msg = `✅ Acta generada: ${d.maquinasConRondas} de ${d.maquinas} máquina(s) con rondas`;

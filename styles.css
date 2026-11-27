@@ -1182,3 +1182,12 @@ td.est-det  { color: #f87171; font-weight: bold; }
   .banner-detenida, .reactivar-detalle { font-size: 0.95rem; }
   .reactivar-pregunta { font-size: 1.05rem; }
 }
+
+/* Aclaracion bajo el campo de jefe de turno en el acta. */
+.nota-jefe {
+  display: block;
+  font-size: 11.5px;
+  color: #94a3b8;
+  margin-top: 4px;
+  line-height: 1.4;
+}

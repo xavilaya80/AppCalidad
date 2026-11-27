@@ -365,14 +365,75 @@ var CLAVE_JEFE_TURNO = "acta_jefe_turno";
 
 // Aceptable para lo que se necesita: descartar tipeos evidentes antes de que
 // MailApp falle con la lista entera y no se envie nada a nadie.
+/* ============================================================
+ * ROTACION DE JEFES DE TURNO
+ * ============================================================
+ *
+ * Dos jefes que se turnan cada DOS SEMANAS: mientras uno esta de Mañana, el
+ * otro esta de Noche, y al cabo de catorce dias se intercambian.
+ *
+ * PARA CAMBIARLO NO HACE FALTA PROGRAMAR: alcanza con editar el texto entre
+ * comillas de las tres lineas de abajo.
+ *
+ *   - Si entra otro jefe, se cambia el nombre.
+ *   - Si cambia el dia en que arranca el ciclo, se cambia la fecha.
+ *
+ * La fecha es el LUNES en que empieza un bloque con la asignacion de abajo:
+ * a partir del 2026-11-30, dos semanas con Gustavo Pirela de Mañana y Sergio
+ * Garrido de Noche. Despues del 2026-12-14 se invierten solos, y asi
+ * indefinidamente, hacia adelante y hacia atras.
+ */
+var JEFE_MANANA_INICIAL = "Gustavo Pirela";
+var JEFE_NOCHE_INICIAL  = "Sergio Garrido";
+var INICIO_ROTACION     = "2026-11-30";
+
+/*
+ * Quien corresponde segun la rotacion, para una fecha operativa y un turno.
+ *
+ * Es una PROPUESTA, no una imposicion: el campo del acta queda editable, porque
+ * la rotacion real se rompe con vacaciones, licencias y reemplazos de un dia, y
+ * un acta que afirma que alguien estaba de jefe cuando no estaba es un registro
+ * falso, no un detalle.
+ */
+function jefeDeTurnoPropuesto(fechaOperativa, turno) {
+  var iso = String(fechaOperativa || "").substr(0, 10);
+  if (iso.length !== 10) return "";
+
+  // Mediodia y no medianoche: evita que un cambio de horario de verano corra la
+  // fecha un dia y desplace toda la rotacion.
+  var inicio = new Date(INICIO_ROTACION + "T12:00:00");
+  var fecha = new Date(iso + "T12:00:00");
+  if (isNaN(inicio.getTime()) || isNaN(fecha.getTime())) return "";
+
+  var dias = Math.floor((fecha.getTime() - inicio.getTime()) / 86400000);
+  var bloque = Math.floor(dias / 14);
+
+  // El % de JavaScript devuelve negativo para fechas anteriores al inicio; esto
+  // lo normaliza para que la rotacion tambien valga hacia atras.
+  var par = ((bloque % 2) + 2) % 2;
+
+  var esManana = String(turno || "").toLowerCase().indexOf("noche") === -1;
+
+  if (par === 0) return esManana ? JEFE_MANANA_INICIAL : JEFE_NOCHE_INICIAL;
+  return esManana ? JEFE_NOCHE_INICIAL : JEFE_MANANA_INICIAL;
+}
+
 var RE_CORREO = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]{2,}$/;
 
 function leerConfigActa() {
   var props = PropertiesService.getScriptProperties();
   var crudo = props.getProperty(CLAVE_DESTINATARIOS) || "";
+  /*
+   * El jefe de turno YA NO se recuerda.
+   *
+   * Los destinatarios de correo si: son siempre los mismos y retipearlos cada
+   * noche es una molestia inutil. El jefe, en cambio, cambia cada dos semanas,
+   * y recordarlo era justamente lo que hacia que todas las actas salieran con
+   * el mismo nombre. Ahora lo propone la rotacion, en jefeDeTurnoPropuesto.
+   */
   return {
     destinatarios: crudo ? crudo.split(",") : [],
-    jefeTurno: props.getProperty(CLAVE_JEFE_TURNO) || ""
+    jefeTurno: ""
   };
 }
 
@@ -441,10 +502,25 @@ function medicionLegible(valor) {
 
 function primerValorUtil(valores) {
   for (var i = valores.length - 1; i >= 0; i--) {
-    var v = String(valores[i] === null || valores[i] === undefined ? "" : valores[i]).trim();
-    if (v && v !== "N/A" && v !== "-") return v;
+    if (esValorUtil(valores[i])) {
+      return String(valores[i]).trim();
+    }
   }
   return "";
+}
+
+/*
+ * Un valor sirve para el acta solo si dice algo.
+ *
+ * "No Aplica" y "N/A" se guardan cuando el inspector marca esa opcion, y son
+ * tan poco informativos como una celda vacia: si otra cavidad o otra ronda si
+ * tiene el dato, hay que preferir ese.
+ */
+function esValorUtil(valor) {
+  var v = String(valor === null || valor === undefined ? "" : valor).trim();
+  if (!v || v === "-") return false;
+  var bajo = v.toLowerCase();
+  return bajo !== "n/a" && bajo !== "no aplica" && bajo !== "noaplica";
 }
 
 /*
@@ -567,6 +643,30 @@ function construirFilasActa(turno, fechaOperativa) {
     }
   }
 
+  /*
+   * CICLO POR RONDA, buscado en TODAS las cavidades.
+   *
+   * La cabecera guarda solo la cavidad 1 de cada ronda, pero el tiempo de ciclo
+   * es un dato de la MAQUINA: es el mismo para todo el molde, asi que el
+   * inspector suele anotarlo en una sola cavidad, y no siempre en la primera.
+   * Cuando lo anotaba en la cavidad 3, la cabecera quedaba vacia o con "N/A" y
+   * la columna Ciclo del acta salia en blanco aunque el dato existiera.
+   *
+   * Aqui se recorre el detalle y se toma el primer ciclo real que aparezca en
+   * cualquier cavidad de esa ronda.
+   */
+  var COL_CICLO_MED = 16 + MEDICIONES_ORDEN.indexOf("ciclo");
+  var ciclosPorRonda = {};
+
+  for (var dc = 1; dc < dataDet.length; dc++) {
+    if (!dataDet[dc][1]) continue;
+    var idRondaDet = String(dataDet[dc][1]);
+    if (ciclosPorRonda[idRondaDet]) continue;   // ya se encontro uno
+
+    var medido = medicionLegible(dataDet[dc][COL_CICLO_MED]);
+    if (esValorUtil(medido)) ciclosPorRonda[idRondaDet] = String(medido).trim();
+  }
+
   // Rondas del turno, agrupadas por maquina.
   var porMaquina = {};
   for (var r = 1; r < dataCab.length; r++) {
@@ -654,9 +754,15 @@ function resumirMaquinaActa(maquina, rondas, fallasPorId, vigente, ultimaProd) {
     productos.push(f[6]);
     lotesMp.push(f[8]);
     lotesBxa.push(f[9]);
-    // Red de seguridad: una celda que quedo guardada como fecha se muestra de
-    // vuelta como numero, aunque todavia no se haya corrido la reparacion.
-    ciclos.push(medicionLegible(f[19]));
+    /*
+     * Primero la cabecera (cavidad 1) y, si ahi no hay nada util, el ciclo que
+     * se haya encontrado en cualquier otra cavidad de la misma ronda.
+     *
+     * medicionLegible cubre ademas el caso de una celda que Sheets convirtio en
+     * fecha, aunque todavia no se haya corrido la reparacion.
+     */
+    var cicloCab = medicionLegible(f[19]);
+    ciclos.push(esValorUtil(cicloCab) ? cicloCab : (ciclosPorRonda[String(f[0])] || ""));
 
     if (estado === "Detenida") {
       var motivo = extraerMotivoDetencion(obs);
@@ -825,7 +931,15 @@ function generarActaTraspaso(data) {
     turno: turno,
     fechaOperativa: fecha,
     inspector: data.inspector || "",
-    jefeTurno: data.jefeTurno || "",
+    /*
+     * Si no llega jefe desde la app, se calcula por rotacion.
+     *
+     * Antes este hueco se llenaba con el ultimo jefe que alguien hubiera escrito
+     * alguna vez, guardado en las propiedades del script. Por eso todas las
+     * actas salian con el mismo nombre: nadie cambiaba un campo que ya venia
+     * completo, y el valor se arrastraba turno tras turno.
+     */
+    jefeTurno: data.jefeTurno || jefeDeTurnoPropuesto(fecha, turno),
     observaciones: data.observaciones || ""
   });
 
@@ -1460,7 +1574,20 @@ function doGet(e) {
     desviaciones: desviaciones,
     desviacionesTruncadas: desviacionesTruncadas,
     resumenTurnos: resumenTurnos,
+    /*
+     * Ademas de los destinatarios, viaja la rotacion de jefes: los dos nombres y
+     * la fecha de arranque del ciclo.
+     *
+     * Se mandan los DATOS y no el nombre ya resuelto porque la app necesita
+     * recalcular la propuesta cuando el inspector cambia el turno o la fecha en
+     * el modal del acta, sin volver a consultar al servidor.
+     */
     configActa: leerConfigActa(),
+    rotacionJefes: {
+      mananaInicial: JEFE_MANANA_INICIAL,
+      nocheInicial: JEFE_NOCHE_INICIAL,
+      inicio: INICIO_ROTACION
+    },
     // La tablet necesita saber que maquinas estan detenidas AHORA para poder
     // pedir la reactivacion antes de dejar inspeccionar.
     estadoMaquinas: estadoActualMaquinas(sheetCab),
